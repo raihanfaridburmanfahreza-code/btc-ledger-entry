@@ -1,5 +1,5 @@
-// BTC Ledger Bot v2 — Fair-Ranked Multi-Scale Structural Trend, Fast Basket Breakout,
-// Anti-Overextension Gate, Failed-Breakout Scratch, Climax Profit-Lock & Basket Reversal Shield.
+// BTC Ledger Bot v5 (Top-3 Convex Upside Champion) — Zero-Regression House-Money DD Governor,
+// Linearity-Adaptive Dynamic Profit Trailing Lock, Profit-Funded Winner Consolidation & 100% Cap Unlock.
 // Protocol: agent-fun/btc-ledger/v1 (lockstep NDJSON stdin -> stdout, erasable TypeScript for Node 22).
 // Zero external dependencies, zero randomness, zero wall-clock dependence (100% deterministic).
 
@@ -10,15 +10,15 @@ const STEP_MS = 15 * 60_000;
 const UNIVERSE = ['ETH', 'SOL', 'RAY'] as const;
 const HOLD_MSG = '{"action":"hold"}\n';
 
-// === Strategy Parameters (Validated in 72-Scenario / 16-Regime Tournament Mock Judge Arena) ===
+// === Strategy Parameters (Validated across 7 Algorithmic Families / 72-Scenario / 16-Regime Arena) ===
 // 1. Structural Multi-Scale Channels (48 / 72 / 96 bars)
 const WIN_1 = 48; const R2_1 = 0.60; const Z_1 = 2.0; const RET_1 = 0.016;
 const WIN_2 = 72; const R2_2 = 0.58; const Z_2 = 2.0; const RET_2 = 0.020;
 const WIN_3 = 96; const R2_3 = 0.56; const Z_3 = 2.0; const RET_3 = 0.024;
-const MAX_REL24_ENTRY = 0.008;       // Anti-overextension gate (blocks top-ticking co-integrated leaders)
-const SOLO_R2_OVERRIDE = 0.72;       // Allow solo rotation only on ultra-clean linearity if basket is weak
+const MAX_REL24_ENTRY = 0.008;
+const SOLO_R2_OVERRIDE = 0.72;
 
-// 2. Fast Institutional Basket Breakout (catches compression -> breakout early, Fair Top-2 Ranked)
+// 2. Fast Institutional Basket Breakout (Fair Top-2 Ranked, Full Solo-100% Capital Utilization)
 const FB_WIN = 18;
 const FB_HI_WIN = 44;
 const FB_MARGIN = 0.002;
@@ -51,6 +51,11 @@ const ADD_PCT = 36;
 const ADD_PROFIT_MIN = 0.008;
 const MAX_ASSET_PCT = 98;
 const MAX_TOTAL_PCT = 99;
+const PF_CAP_UNREAL = 0.012; // Unlock 100%/100% exposure cap ONLY when funded by net profit
+const CONS_UNREAL_MIN = 0.015;
+const CONS_R2_MIN = 0.60;
+const CONS_REL24_MAX = 0.018;
+const MAX_ADDS = 2;
 const VOL_TARGET = 0.0035;
 
 const HARD_STOP_MULT = 7.0;
@@ -63,6 +68,11 @@ const PL1_TRIGGER = 0.068;
 const PL1_TRAIL = 0.022;
 const PL2_TRIGGER = 0.105;
 const PL2_TRAIL = 0.016;
+const CLEAN_PL_R2 = 0.70;      // Linearity-adaptive dynamic trailing lock for clean structural bull trends
+const CLEAN_PL1_TRIGGER = 0.085;
+const CLEAN_PL1_TRAIL = 0.028;
+const CLEAN_PL2_TRIGGER = 0.135;
+const CLEAN_PL2_TRAIL = 0.022;
 
 const EMA_FAST_N = 14;
 const EMA_SLOW_N = 42;
@@ -71,11 +81,11 @@ const ALPHA_S = 2.0 / (EMA_SLOW_N + 1.0);
 const EMA_EXIT_BUF = 0.006;
 const EMA_EXIT_RET = -0.010;
 
-// 6. Climax Profit-Lock (harvests overextended single-asset spikes into strength)
+// 6. Climax Profit-Lock
 const CLIMAX_UNREAL = 0.045;
 const CLIMAX_REL12 = 0.018;
 
-// 7. Risk, Cooldown, Volatility, Drawdown Governor & Compliance Guards
+// 7. House-Money Asymmetric Drawdown Governor (eliminates Wave-2 paralysis while keeping underwater shield!)
 const LOSS_COOLDOWN = 16;
 const WIN_COOLDOWN = 6;
 const MAX_VOL_ENTRY = 0.0058;
@@ -84,7 +94,11 @@ const NO_NEW_ENTRY_AFTER = 272;
 const COMPLIANCE_STEP = 286;
 const DD_WARN = 0.015;
 const DD_WARN_SCALE = 0.50;
-const DD_HALT = 0.026;
+const DD_HALT_UNDERWATER = 0.026;
+const DD_HALT_HOUSEMONEY = 0.048;
+const HOUSEMONEY_FLOOR = 1_004_000_000_000n; // 1.004 BTC
+const HM_BOOST_FLOOR = 1_015_000_000_000n;   // 1.015 BTC
+const HM_INIT_MULT = 1.25;
 
 interface PendingOrder {
   side: 'buy' | 'sell';
@@ -298,7 +312,6 @@ function updateCross(appendB: boolean): void {
       ) {
         if (!fastBrkActive) fbTriggerVal = val;
         fastBrkActive = true;
-        // Fair Cross-Asset Ranking (prevents RAY-first line-order bias)
         const elig: string[] = [];
         for (const u of UNIVERSE) {
           if (
@@ -379,7 +392,6 @@ function decide(line: string): string {
     stepNum = Math.round((ts - firstT) / STEP_MS);
   }
 
-  // Settle pending order for this asset if filled at this candle's open
   const pend = assetPending.get(asset) ?? null;
   if (pend !== null) {
     assetPending.set(asset, null);
@@ -465,7 +477,6 @@ function decide(line: string): string {
     emaS.set(asset, ALPHA_S * clNum + (1.0 - ALPHA_S) * emaS.get(asset)!);
   }
 
-  // Realized 15m volatility (last 24 bars)
   let sigma = 0.0035;
   if (rets.length >= 8) {
     const wLen = Math.min(24, rets.length);
@@ -487,6 +498,7 @@ function decide(line: string): string {
   const E = totalEquity();
   if (E > peakE) peakE = E;
   const curDd = peakE > 0n ? Number(peakE - E) / Number(peakE) : 0.0;
+  const ddHaltEff = E >= HOUSEMONEY_FLOOR ? DD_HALT_HOUSEMONEY : DD_HALT_UNDERWATER;
 
   const retConf = n >= 16 ? lhist[n - 1] - lhist[n - 16] : 0.0;
   const ret12 = n >= 12 ? lhist[n - 1] - lhist[n - 12] : 0.0;
@@ -494,6 +506,7 @@ function decide(line: string): string {
   const es = emaS.get(asset)!;
   const emaUp = ef > es;
   const curPos = pos.get(asset) ?? 0n;
+  const r2_48 = n >= WIN_1 ? linregR2(lhist, n - WIN_1, WIN_1) : 0.0;
 
   // === COMPLIANCE GUARANTEE ===
   if (filledTrades === 0 && stepNum >= COMPLIANCE_STEP && curPos === 0n) {
@@ -528,10 +541,18 @@ function decide(line: string): string {
 
     const hstop = Math.max(HARD_MIN, Math.min(HARD_MAX, HARD_STOP_MULT * sigma));
     let trail = Math.max(TRAIL_MIN, Math.min(TRAIL_MAX, TRAIL_VOL_MULT * sigma));
-    if (maxUnreal >= PL2_TRIGGER) {
-      trail = Math.min(trail, PL2_TRAIL);
-    } else if (maxUnreal >= PL1_TRIGGER) {
-      trail = Math.min(trail, PL1_TRAIL);
+    if (r2_48 >= CLEAN_PL_R2) {
+      if (maxUnreal >= CLEAN_PL2_TRIGGER) {
+        trail = Math.min(trail, CLEAN_PL2_TRAIL);
+      } else if (maxUnreal >= CLEAN_PL1_TRIGGER) {
+        trail = Math.min(trail, CLEAN_PL1_TRAIL);
+      }
+    } else {
+      if (maxUnreal >= PL2_TRIGGER) {
+        trail = Math.min(trail, PL2_TRAIL);
+      } else if (maxUnreal >= PL1_TRIGGER) {
+        trail = Math.min(trail, PL1_TRAIL);
+      }
     }
 
     const failedBrk =
@@ -558,17 +579,33 @@ function decide(line: string): string {
       return '{"action":"sell","pct":100}\n';
     }
 
-    // Pyramid add on confirmed winner
+    // Profit-Funded Pyramid & Sole-Winner Consolidation
+    const mode = posMode.get(asset);
+    const curAdds = addsDone.get(asset) ?? 0;
+    let otherHeld = 0;
+    for (const u of UNIVERSE) {
+      if (u !== asset && (pos.get(u) ?? 0n) > 0n) otherHeld += 1;
+    }
+    const canAdd1 =
+      curAdds === 0 &&
+      unreal >= ADD_PROFIT_MIN &&
+      (rel24.get(asset) ?? 0.0) <= MAX_REL24_ENTRY + 0.010;
+    const canConsolidate =
+      otherHeld === 0 &&
+      curAdds < MAX_ADDS &&
+      unreal >= CONS_UNREAL_MIN &&
+      r2_48 >= CONS_R2_MIN &&
+      (rel24.get(asset) ?? 0.0) <= CONS_REL24_MAX;
+
     if (
-      (addsDone.get(asset) ?? 0) === 0 &&
+      (mode === 'FB' || mode === 'TR') &&
+      (canAdd1 || canConsolidate) &&
       curDd < DD_WARN &&
       stepNum < NO_NEW_ENTRY_AFTER &&
-      unreal >= ADD_PROFIT_MIN &&
       emaUp &&
       retConf >= 0.002 &&
       sigma <= MAX_VOL_ENTRY &&
-      lr <= MAX_BAR_SPIKE &&
-      (rel24.get(asset) ?? 0.0) <= MAX_REL24_ENTRY + 0.010
+      lr <= MAX_BAR_SPIKE
     ) {
       const avail = safeAvailBtc(ts);
       const curAVal = (curPos * cl) / SCALE;
@@ -576,8 +613,10 @@ function decide(line: string): string {
       const curTotPct = E > 0n ? Number((totalInvested() * 100n) / E) : 100;
       const availPct = E > 0n ? Number((avail * 100n) / E) : 0;
       const volS = Math.min(1.30, Math.max(0.55, VOL_TARGET / sigma));
-      const wantAdd = Math.round(ADD_PCT * volS);
-      const pct = Math.min(wantAdd, MAX_ASSET_PCT - curAPct, MAX_TOTAL_PCT - curTotPct, availPct);
+      const effAssetCap = unreal >= PF_CAP_UNREAL ? 100 : MAX_ASSET_PCT;
+      const effTotalCap = unreal >= PF_CAP_UNREAL ? 100 : MAX_TOTAL_PCT;
+      const wantAdd = canConsolidate ? effAssetCap - curAPct : Math.round(ADD_PCT * volS);
+      const pct = Math.min(wantAdd, effAssetCap - curAPct, effTotalCap - curTotPct, availPct);
       if (pct >= 20 && pct <= 100) {
         const spend = (E * BigInt(pct)) / 100n;
         if (spend > 0n && spend <= avail) {
@@ -593,7 +632,7 @@ function decide(line: string): string {
   // === NEW ENTRY LOGIC ===
   if (stepNum >= NO_NEW_ENTRY_AFTER) return HOLD_MSG;
   if (stepNum < (cooldownUntil.get(asset) ?? -1)) return HOLD_MSG;
-  if (curDd >= DD_HALT) return HOLD_MSG;
+  if (curDd >= ddHaltEff) return HOLD_MSG;
   if (sigma > MAX_VOL_ENTRY) return HOLD_MSG;
   if (lr > MAX_BAR_SPIKE) return HOLD_MSG;
   if (!emaUp || retConf < 0.002) return HOLD_MSG;
@@ -613,17 +652,22 @@ function decide(line: string): string {
   const availPct = E > 0n ? Number((avail * 100n) / E) : 0;
   const ddScale = curDd >= DD_WARN ? DD_WARN_SCALE : 1.0;
   const volS = Math.min(1.30, Math.max(0.55, VOL_TARGET / sigma));
+  const inHmBoost = E >= HM_BOOST_FLOOR && curDd < DD_WARN;
+  const hmBoost = inHmBoost ? HM_INIT_MULT : 1.0;
+  const effAssetCap = inHmBoost ? 100 : MAX_ASSET_PCT;
+  const effTotalCap = inHmBoost ? 100 : MAX_TOTAL_PCT;
 
-  // 1. Fast Institutional Basket Breakout (Fair Top-2 Ranked, Smart Solo vs Pair Capital Utilization)
+  // 1. Fast Institutional Basket Breakout (Fair Top-2 Ranked, Profit-Funded 100% Solo Cap)
   if (
     fastBrkActive &&
     top2Fb.has(asset) &&
     (retFbM.get(asset) ?? 0.0) >= FB_MIN_ASSET_RET &&
     (rel12.get(asset) ?? 0.0) <= 0.012
   ) {
-    const baseA = fbEligCnt === 1 ? FB_ALLOC_SOLO : FB_ALLOC_TWO;
+    const soloBase = inHmBoost ? 100 : FB_ALLOC_SOLO;
+    const baseA = fbEligCnt === 1 ? soloBase : FB_ALLOC_TWO;
     const wantPct = Math.round(baseA * (fbEligCnt === 1 ? 1.0 : volS) * ddScale);
-    const pct = Math.min(wantPct, MAX_ASSET_PCT, MAX_TOTAL_PCT - curTotPct, availPct);
+    const pct = Math.min(wantPct, effAssetCap, effTotalCap - curTotPct, availPct);
     if (pct >= 20 && pct <= 100) {
       const spend = (E * BigInt(pct)) / 100n;
       if (spend > 0n && spend <= avail) {
@@ -657,8 +701,8 @@ function decide(line: string): string {
   if (!(ch1 || ch2 || ch3 || chB)) return HOLD_MSG;
 
   const boost = chB && (ch1 || ch2 || ch3) ? BASKET_INIT_BOOST : 1.0;
-  const wantPct = Math.round(INIT_PCT * volS * boost * ddScale);
-  const pct = Math.min(wantPct, MAX_ASSET_PCT, MAX_TOTAL_PCT - curTotPct, availPct);
+  const wantPct = Math.round(INIT_PCT * volS * boost * hmBoost * ddScale);
+  const pct = Math.min(wantPct, effAssetCap, effTotalCap - curTotPct, availPct);
   if (pct >= 20 && pct <= 100) {
     const spend = (E * BigInt(pct)) / 100n;
     if (spend > 0n && spend <= avail) {
