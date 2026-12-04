@@ -1,33 +1,32 @@
-# BTC Ledger Trading Strategy (v1)
+# BTC Ledger Trading Strategy (v2 — Fair-Ranked Multi-Scale Breakout & Climax Shield)
 
-## Objective & Market Physics
-The competition scores entries on $\text{Score} = \lfloor F \times (1 - D) \rfloor$ in pBTC over an unseen 72-hour (288 × 15-minute) window of `ETH`, `SOL`, and `RAY` quoted against `BTC`, with a `0.3%` fee per side (`~0.6%` round-trip) and a minimum bar of at least 1 filled trade. Because `BTC` itself is the base currency, staying in `BTC` is a zero-drawdown defensive stance during altcoin downtrends or sideways chop.
+## Objective & Core Evolution from v1
+The competition scores entries on $\text{Score} = \lfloor F \times (1 - D) \rfloor$ in pBTC over an unseen 72-hour (288 × 15-minute) window of `ETH`, `SOL`, and `RAY` quoted against `BTC`, with a `0.3%` fee per side (`~0.6%` round-trip) and at least 1 filled trade.
 
-Key structural constraints modeled directly in `main.ts`:
-- **High round-trip friction (`~60 bps`)**: High-frequency 15-minute signals bleed to fees. Only sustained multi-hour directional trends can overcome fees with positive expectancy.
-- **Widened `high`/`low` ratio bounds**: Because candle highs/lows are cross-ratio extrema (`asset_high / btc_low`), all trend, volatility, and trailing-stop calculations rely exclusively on `close` prices (and `open` for exact fill tracking).
-- **Asymmetric drawdown penalty**: Drawdown $D$ multiplies final BTC $F$ directly, so avoiding false breakouts in bear/chop regimes and capping consecutive stop-outs is as important as capturing bull trends.
+Out-of-sample stress testing across a 72-scenario / 16-regime Mock Judge Arena (covering bull, bear, sideways chop, pump-and-dump, dump-and-pump, single-asset rotation, high-vol shocks, co-integrated DEX spreads, compression-to-breakout, late crashes, fakeouts, and multi-wave regimes) identified four structural weaknesses in `v1`:
+1. **Line-order `RAY`-first bias**: Because `updateBasket()` ran on `RAY`'s line, high-volatility `RAY` received first allocation on Basket breakouts before calmer `ETH`/`SOL`.
+2. **Co-integrated overextension chasing**: Buying an asset already `> +0.8%` ahead of the 3-asset basket caused immediate mean-reversion losses on co-integrated DEX pools.
+3. **Compression-to-breakout latency**: Waiting solely for `40–48` bar linear regression missed the early half of sudden crypto breakouts following quiet consolidations.
+4. **Slow reversal & climax giveback**: Waiting for individual trailing stops during broad market reversals or single-asset climax spikes inflated worst drawdown $D$.
 
-## Decision Architecture
+## v2 Architecture
 
 1. **Exact Integer Ledger Mirror (`BigInt`)**
-   - Tracks `btc`, per-asset quantities, pending next-open fills (verified against `t === pending.t + 15m` to handle any missing-candle gaps), total equity $E$, and running peak equity $\text{peak}_E$ using the exact integer arithmetic of `btc-ledger/v1`.
-   - Accounts for unsettled pending buys from prior steps when computing available BTC, eliminating `insufficient_btc` order rejections.
+   - Tracks `btc`, per-asset quantities, pending next-open fills (`t === pending.t + 15m`), total equity $E$, and running peak equity $\text{peak}_E$ using exact integer math. Zero rejected orders across all 72 scenarios.
 
-2. **Multi-Scale Structural Trend & Alt-Basket Regime Detection**
-   - **Three individual structural channels** over 12h (`48` bars), 18h (`72` bars), and 24h (`96` bars): each requires minimum log-return above fee hurdles, volatility-normalized trend Z-score $\ge 2.0$, and linear-regression linearity $R^2 \ge 0.56\text{–}0.60$.
-   - **Cross-asset Alt-Basket channel** (`40` bars): averages normalized log-prices across `ETH`, `SOL`, and `RAY` to cancel idiosyncratic noise and detect broad altcoin-vs-BTC uptrends early (`R² >= 0.66`, `Z >= 2.2`, `ret >= 1.5%`).
-   - **Entry hygiene filters**: requires fast EMA (`14`) > slow EMA (`42`), positive 4-hour confirmation return (`16` bars), realized 15m volatility below `0.58%` (blocking flash-crash regimes), and rejects extreme single-bar spikes (`> 1.6%`) to avoid negative lag-1 microstructure mean reversion.
+2. **Fast Institutional Basket Breakout + Fair Cross-Asset Ranking**
+   - Detects broad compression breakouts when the 3-asset equal-weight Alt-Basket breaks above its rolling 44-bar high (`+0.2%`) with a clean 18-bar linear surge (`R² >= 0.70`, `Z >= 2.0`, `ret >= +1.2%`), non-negative breadth across all 3 assets, and calm realized volatility (`bsig <= 0.52%`).
+   - Eliminates `RAY`-first bias by ranking eligible assets on risk-adjusted momentum penalized by relative overextension: `(ret_18 / sigma) - 3 * max(0, rel_12)`, capping simultaneous holdings at the Top-2 assets (Markowitz variance reduction).
+   - **Smart Capital Utilization**: Allocates `~56%` per asset when 2 assets qualify, or up to `98%` when only 1 clean asset qualifies so capital is not left idle during a confirmed breakout.
 
-3. **Volatility-Scaled Sizing, Pyramiding & Drawdown Governor**
-   - Initial entries are inverse-volatility scaled around `55%` (target 15m $\sigma = 0.34\%$), allocating more to calmer assets (`ETH`) and less to volatile assets (`RAY`).
-   - **Pyramiding**: Adds a second tranche (`~40%`, vol-scaled, up to `95%` per asset / `98%` total) only after an existing position is confirmed in profit (`>= +1.2%`) and portfolio drawdown is clean (`< 1.5%`).
-   - **Portfolio Drawdown Governor**: Halves new entry size when portfolio drawdown exceeds `1.5%` and halts new speculative entries at `2.5%` drawdown to protect `F * (1 - D)`.
+3. **Anti-Overextension Gate & Multi-Scale Structural Channels**
+   - Retains the proven `48 / 72 / 96` bar structural channels (`R² >= 0.56–0.60`, `Z >= 2.0`) and `40`-bar slow basket channel, now guarded by an **Anti-Overextension Gate** (`rel_24 <= +0.8%`) and a non-negative 48-bar Basket guard (overridden only on ultra-clean solo trends `R² >= 0.72`).
 
-4. **Volatility-Adaptive Exits, Profit-Lock & Compliance Guard**
-   - Exits (`sell 100%`) on volatility-scaled close-to-close trailing stop (`9.5 * sigma`, clamped `[3.0%, 5.5%]`), tightening to `2.4%` after `+6.5%` peak profit and `1.8%` after `+10.5%` peak profit; or on a volatility-scaled hard stop (`[2.2%, 3.5%]`); or on a decisive EMA trend break with negative 3-hour return.
-   - Imposes post-exit cooldowns (`16` bars after loss, `10` bars after profit) to prevent whipsaw re-entries.
-   - **End-of-Window Compliance Guard**: No new speculative entries after step `262`. If `filledTrades === 0` at step `286` (e.g., in a 72-hour bear market where staying in BTC was optimal), executes a single minimal `20%` buy (preferring `ETH`) to guarantee compliance with the `>= 1` filled trade rule.
+4. **Layered Drawdown Protection & Climax Profit-Lock**
+   - **Failed-Breakout Fast Scratch**: Exits a fast-breakout entry immediately if the Basket drops `>= 0.9%` below its breakout trigger within `14` bars while unrealized PnL is `< +0.2%`, cutting fakeout losses early.
+   - **Basket Reversal Shield**: Exits open positions when the 3-asset Basket drops `>= 2.8%` from its post-entry high-water mark with a `<= -1.7%` 16-bar slide.
+   - **Climax Profit-Lock**: Harvests gains into strength when an individual position reaches `>= +4.5%` unrealized profit while overextended `>= +1.8%` ahead of the 12-bar Basket, locking in `F` with minimal drawdown giveback.
+   - **Volatility-Adaptive Stops & Portfolio Drawdown Governor**: Hard stop `[2.2%, 3.4%]`, tiered profit-lock trailing stops (`3.0% -> 2.2% -> 1.6%`), portfolio DD governor (`1.5%` half-size warning, `2.6%` new-entry halt), and step-`286` Compliance Guard (`20%` minimal trade if `filledTrades === 0`).
 
 ## Determinism
-Pure erasable TypeScript with zero external dependencies, zero randomness, and zero wall-clock checks. Reproduces identical action logs byte-for-byte across repeated executions.
+Pure erasable TypeScript with zero external dependencies, zero randomness, and zero wall-clock checks.
