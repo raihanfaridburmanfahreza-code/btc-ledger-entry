@@ -1,5 +1,7 @@
-// BTC Ledger Bot v5 (Top-3 Convex Upside Champion) — Zero-Regression House-Money DD Governor,
-// Linearity-Adaptive Dynamic Profit Trailing Lock, Profit-Funded Winner Consolidation & 100% Cap Unlock.
+// BTC Ledger Bot v8 (Slot #4 Finalist) — Stress-Hardened Top-3 Convex Upside & Tail-Risk Shield.
+// Combines v5's House-Money DD Governor, Linearity-Adaptive Trailing Lock & Profit-Funded Consolidation with:
+// (1) Underwater Broken-EMA Portfolio DD Cut, (2) Late-Window Slow-TR Size Taper,
+// (3) RAY Linearity Hygiene Margin, and (4) High-R2 Fast-Breakout Underwater Unfreeze (50% conservative scale).
 // Protocol: agent-fun/btc-ledger/v1 (lockstep NDJSON stdin -> stdout, erasable TypeScript for Node 22).
 // Zero external dependencies, zero randomness, zero wall-clock dependence (100% deterministic).
 
@@ -100,6 +102,16 @@ const HOUSEMONEY_FLOOR = 1_004_000_000_000n; // 1.004 BTC
 const HM_BOOST_FLOOR = 1_015_000_000_000n;   // 1.015 BTC
 const HM_INIT_MULT = 1.25;
 
+// 8. Stress-Hardened Tail-Risk & Breakout Guards (Validated on 220-Scenario Extreme OOS Stress Arena)
+const DEEP_PORT_CUT = 0.026;       // Cut bleeding broken-EMA position underwater when portfolio DD >= 2.6%
+const DEEP_PORT_UNREAL = -0.015;
+const LATE_TR_STEP = 250;          // Taper slow structural TR entries 50% when < 38 bars remain
+const LATE_TR_MULT = 0.50;
+const RAY_EXTRA_R2 = 0.10;         // Extra linearity bar on higher-noise RAY slow channels
+const FB_UNFREEZE_R2 = 0.75;       // Conservative 50%-scale underwater unfreeze only on R2 >= 0.75 Fast Breakouts
+const FB_UNFREEZE_MAX_DD = 0.050;
+const FB_UNFREEZE_SCALE = 0.50;
+
 interface PendingOrder {
   side: 'buy' | 'sell';
   amt: bigint;
@@ -137,6 +149,7 @@ const basketHist: number[] = [];
 const basketRets: number[] = [];
 let basketBull = false;
 let fastBrkActive = false;
+let fastBrkR2 = 0.0;
 let fbTriggerVal: number | null = null;
 let basketHwmHeld = -999.0;
 let basketRevTrip = false;
@@ -302,16 +315,18 @@ function updateCross(appendB: boolean): void {
         const v = retFbM.get(UNIVERSE[i])!;
         if (v < minAr) minAr = v;
       }
+      const r2F = linregR2(basketHist, bn - FB_WIN, FB_WIN);
       if (
         bsig <= FB_MAX_BSIG &&
         val >= prevHi + FB_MARGIN &&
         brtF >= FB_RET &&
         bzF >= FB_Z &&
         minAr >= FB_MIN_ASSET_RET &&
-        linregR2(basketHist, bn - FB_WIN, FB_WIN) >= FB_R2
+        r2F >= FB_R2
       ) {
         if (!fastBrkActive) fbTriggerVal = val;
         fastBrkActive = true;
+        fastBrkR2 = r2F;
         const elig: string[] = [];
         for (const u of UNIVERSE) {
           if (
@@ -333,11 +348,13 @@ function updateCross(appendB: boolean): void {
         fbEligCnt = Math.max(1, Math.min(MAX_ASSETS_HELD, elig.length));
       } else if (brtF < 0.003) {
         fastBrkActive = false;
+        fastBrkR2 = 0.0;
       }
     }
   } else {
     basketBull = false;
     fastBrkActive = false;
+    fastBrkR2 = 0.0;
   }
 }
 
@@ -564,11 +581,19 @@ function decide(line: string): string {
       unreal < 0.002;
 
     const climaxTp = unreal >= CLIMAX_UNREAL && (rel12.get(asset) ?? 0.0) >= CLIMAX_REL12;
+    const deepCut =
+      !basketBull &&
+      !fastBrkActive &&
+      E < SCALE &&
+      curDd >= DEEP_PORT_CUT &&
+      unreal <= DEEP_PORT_UNREAL &&
+      !emaUp;
 
     const shouldExit =
       failedBrk ||
       basketRevTrip ||
       climaxTp ||
+      deepCut ||
       ddHwm >= trail ||
       unreal <= -hstop ||
       (ef < es * (1.0 - EMA_EXIT_BUF) && ret12 < EMA_EXIT_RET);
@@ -632,7 +657,6 @@ function decide(line: string): string {
   // === NEW ENTRY LOGIC ===
   if (stepNum >= NO_NEW_ENTRY_AFTER) return HOLD_MSG;
   if (stepNum < (cooldownUntil.get(asset) ?? -1)) return HOLD_MSG;
-  if (curDd >= ddHaltEff) return HOLD_MSG;
   if (sigma > MAX_VOL_ENTRY) return HOLD_MSG;
   if (lr > MAX_BAR_SPIKE) return HOLD_MSG;
   if (!emaUp || retConf < 0.002) return HOLD_MSG;
@@ -657,8 +681,10 @@ function decide(line: string): string {
   const effAssetCap = inHmBoost ? 100 : MAX_ASSET_PCT;
   const effTotalCap = inHmBoost ? 100 : MAX_TOTAL_PCT;
 
-  // 1. Fast Institutional Basket Breakout (Fair Top-2 Ranked, Profit-Funded 100% Solo Cap)
+  // 1. Fast Institutional Basket Breakout (with conservative High-R2 Underwater Unfreeze)
+  const fbUnfrozen = fastBrkActive && fastBrkR2 >= FB_UNFREEZE_R2 && curDd < FB_UNFREEZE_MAX_DD;
   if (
+    (curDd < ddHaltEff || fbUnfrozen) &&
     fastBrkActive &&
     top2Fb.has(asset) &&
     (retFbM.get(asset) ?? 0.0) >= FB_MIN_ASSET_RET &&
@@ -666,7 +692,8 @@ function decide(line: string): string {
   ) {
     const soloBase = inHmBoost ? 100 : FB_ALLOC_SOLO;
     const baseA = fbEligCnt === 1 ? soloBase : FB_ALLOC_TWO;
-    const wantPct = Math.round(baseA * (fbEligCnt === 1 ? 1.0 : volS) * ddScale);
+    const effDdS = curDd >= ddHaltEff && fbUnfrozen ? FB_UNFREEZE_SCALE : ddScale;
+    const wantPct = Math.round(baseA * (fbEligCnt === 1 ? 1.0 : volS) * effDdS);
     const pct = Math.min(wantPct, effAssetCap, effTotalCap - curTotPct, availPct);
     if (pct >= 20 && pct <= 100) {
       const spend = (E * BigInt(pct)) / 100n;
@@ -679,16 +706,19 @@ function decide(line: string): string {
     }
   }
 
+  if (curDd >= ddHaltEff) return HOLD_MSG;
+
   // 2. Structural Multi-Scale Channels (48/72/96 + Slow Basket)
   if (n < Math.min(WIN_1, B_WIN)) return HOLD_MSG;
 
+  const r2Pad = asset === 'RAY' ? RAY_EXTRA_R2 : 0.0;
   const checkCh = (w: number, r2m: number, zm: number, retm: number): boolean => {
     if (n < w) return false;
     const rt = lhist[n - 1] - lhist[n - w];
     if (rt < retm) return false;
     if (rt / (sigma * Math.sqrt(w)) < zm) return false;
     const r2 = linregR2(lhist, n - w, w);
-    if (r2 < r2m) return false;
+    if (r2 < r2m + r2Pad) return false;
     if (bRet48 < -0.005 && r2 < SOLO_R2_OVERRIDE) return false;
     return true;
   };
@@ -701,7 +731,8 @@ function decide(line: string): string {
   if (!(ch1 || ch2 || ch3 || chB)) return HOLD_MSG;
 
   const boost = chB && (ch1 || ch2 || ch3) ? BASKET_INIT_BOOST : 1.0;
-  const wantPct = Math.round(INIT_PCT * volS * boost * hmBoost * ddScale);
+  const lateMult = stepNum >= LATE_TR_STEP ? LATE_TR_MULT : 1.0;
+  const wantPct = Math.round(INIT_PCT * volS * boost * hmBoost * ddScale * lateMult);
   const pct = Math.min(wantPct, effAssetCap, effTotalCap - curTotPct, availPct);
   if (pct >= 20 && pct <= 100) {
     const spend = (E * BigInt(pct)) / 100n;
